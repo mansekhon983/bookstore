@@ -102,3 +102,16 @@ dist
 
 # TernJS port file
 .tern-port
+
+# ---- I3 performance testing ----
+# Scratch folder from an earlier attempt, not part of the submission
+_archive/
+jmeter.log
+
+# The Node .gitignore above excludes dist/ and bower_components/, but JMeter's
+# generated HTML report keeps its CSS and JS in folders with those exact names.
+# Without these exceptions the reports get committed without any styling.
+!jmeter/html-report-*/sbadmin2-1.0.7/dist/
+!jmeter/html-report-*/sbadmin2-1.0.7/dist/**
+!jmeter/html-report-*/sbadmin2-1.0.7/bower_components/
+!jmeter/html-report-*/sbadmin2-1.0.7/bower_components/**

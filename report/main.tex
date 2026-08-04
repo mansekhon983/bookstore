@@ -1,0 +1,310 @@
+\documentclass[conference,letterpaper,10pt]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\begin{document}
+
+\title{Performance Testing the BookStore with JMeter}
+
+\author{\IEEEauthorblockN{Amanpreet Sekhon}
+\IEEEauthorblockA{Department of Computing Science, University of Alberta\\
+CCID: assekho2 \quad Repository: \url{https://github.com/assekho2/bookstore}}}
+
+\maketitle
+
+\begin{abstract}
+I used JMeter to test the BookStore site, which lists and searches book covers
+and runs in Docker with only half a CPU core and 50~MB of memory. I tested all
+four endpoints, ran the same test at six different user counts, and then pushed
+it until it broke. It's fast enough for a small number of users, it stops
+getting any faster after about 10, and at around 38 concurrent users it runs out
+of memory and the container dies instead of just slowing down.
+\end{abstract}
+
+% ===========================================================================
+\section{Performance Concerns}
+% ===========================================================================
+
+The BookStore is read-only. You look at a list of books, filter by category,
+search by title, and load cover images. Nobody writes anything and there are no
+accounts, so a lot of the usual performance worries don't apply.
+
+Two things decide what actually matters. First, every page is built on the
+server: it queries MongoDB and renders the whole result set into HTML on
+every single request. Second, \texttt{docker-compose.yml} limits the app
+container to \texttt{cpus: 0.5} and \texttt{mem\_limit: 50m}. I checked those
+limits were really being applied with \texttt{docker inspect}, which reported
+\texttt{NanoCpus=500000000} and \texttt{Memory=52428800}. So it's a small box
+doing real work on every request. That gives me four things to care about.
+
+\textbf{C1: Is it fast enough to feel responsive?} People sit and wait for a
+page to load, so response time is what they actually notice. And they only
+notice when it's slow, so I care more about the slowest requests than the
+average one.
+
+\textbf{C2: How many people can use it at once?} The container is a fixed
+size, so knowing how many users it handles before it stops feeling fast tells
+you how many copies you'd need to run.
+
+\textbf{C3: What happens when it's overloaded?} With 50~MB of memory and a
+page that puts every book into one response, running out of memory is a real
+risk. An app that gets slow but stays up is much easier to deal with than one
+that crashes, so I want to know which one this is.
+
+\textbf{C4: How big are the responses?} The main page sends every book at
+once. That costs bandwidth and makes the browser do more work, and on a phone
+it can easily be the slowest part.
+
+I skipped startup time (the container runs continuously) and write performance
+(there are no writes).
+
+% ===========================================================================
+\section{Measures}
+% ===========================================================================
+
+Table~\ref{tab:measures} lists what I measured and where I drew the line
+between good and bad. For response time I used the usual usability rule of
+thumb: about one second is where it stops feeling instant, and about ten
+seconds is where people give up. I put my ``bad'' line at three seconds instead
+of ten because loading a page of books is just a normal click, not something
+you'd expect to wait for.
+
+\begin{table}[t]
+\caption{What I measured}
+\label{tab:measures}
+\centering
+\small
+\begin{tabular}{@{}p{0.26\columnwidth}p{0.13\columnwidth}p{0.49\columnwidth}@{}}
+\toprule
+\textbf{Measure} & \textbf{Unit} & \textbf{Good / OK / bad} \\
+\midrule
+M1 Response time (p50 and p95) per endpoint & ms &
+$p95 \le 1000$ good; $1000$--$3000$ OK; $>3000$ bad \\
+M2 Throughput of successful requests & req/s &
+higher is better; where it flattens out is the ceiling \\
+M3 Error rate & \% &
+$<0.1$ good; $0.1$--$1$ OK; $>1$ bad \\
+M4 Most users it can handle & users &
+highest count with $p95 \le 3000$~ms and errors $\le 1\%$ \\
+M5 Response size & KiB &
+smaller is better; over 100~KiB per page is bad on mobile \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+I measured response time and errors from JMeter's side, not the server's, since
+that includes queueing and connection time and that's what a real user
+experiences. M4 isn't measured directly. I work it out from the other
+numbers, and it's the one you'd actually use to plan capacity.
+
+% ===========================================================================
+\section{Measurement Process}
+% ===========================================================================
+
+\subsection{Setup}
+Everything ran on one Windows~10 laptop (6 logical CPUs, 15.6~GB RAM) with
+Docker Desktop and JMeter~5.6.3 using the JMeter GUI. JMeter and the app are on
+the same machine talking over localhost. That's a trade-off: there's no network
+noise, which makes comparing endpoints fair, but it also means my numbers don't
+include any real network delay, and JMeter is competing with the app for CPU.
+Since the app only gets half a core out of six, I don't think JMeter was what
+slowed it down. JMeter also warns that GUI mode isn't ideal for load testing
+for this reason, which is worth keeping in mind when reading the numbers.
+
+\subsection{What I tested}
+The README lists two endpoints, but \texttt{app.js} also has
+\texttt{express.static('views/images')}, which serves the cover images that
+every page links to. A browser loads way more images than pages, so leaving
+them out would miss most of the traffic. I tested four things:
+\texttt{GET /}, \texttt{GET /?category=\{c\}}, \texttt{GET /search?q=\{t\}},
+and \texttt{GET /\{cover\}.jpg}. The database has 379 books in 36 categories,
+not the ``about 800'' the assignment mentions, which matters because it limits
+how big any response can get.
+
+\subsection{The test plan}
+The plan (\texttt{jmeter/bookstore.jmx}) is one Thread Group with an HTTP
+Request Defaults element pointing at \texttt{localhost:3000}, four HTTP Request
+samplers (one per endpoint), and Summary Report, Aggregate Report and Graph
+Results listeners.
+
+Hitting the same URL over and over would just measure a warm cache, so the
+parameters come from three CSV Data Set Config elements that cycle through all
+36 categories, 24 search terms and all 379 image filenames. I picked the search
+terms to cover a range on purpose (\texttt{a} and \texttt{e} match most of
+the catalogue, \texttt{Java} matches a few dozen, and \texttt{zzzz} matches
+nothing), because search runs a regex on an unindexed field, so how expensive
+it is depends on how much it matches.
+
+Because all four samplers sit in the same Thread Group, every user does all
+four requests in order, so the load is an even mix of the four endpoints and I
+get all four measured in a single run.
+
+\subsection{The runs}
+I ran the same plan six times, changing only the number of threads, the ramp-up
+and the loop count, and saving each run to its own \texttt{.jtl} file:
+
+\begin{table}[t]
+\caption{The six runs. Requests is users $\times$ loops $\times$ 4 endpoints.}
+\label{tab:runs}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{File} & \textbf{Users} & \textbf{Ramp-up} & \textbf{Loops} & \textbf{Requests} \\
+\midrule
+\texttt{baseline.jtl} & 1   & 1~s   & 50 & 200 \\
+\texttt{load05.jtl}   & 5   & 5~s   & 30 & 600 \\
+\texttt{load10.jtl}   & 10  & 10~s  & 20 & 800 \\
+\texttt{load25.jtl}   & 25  & 15~s  & 10 & 1{,}000 \\
+\texttt{load50.jtl}   & 50  & 25~s  & 10 & 2{,}000 \\
+\texttt{stress.jtl}   & 200 & 100~s & 20 & 16{,}000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The first run is the baseline with no competition, so I have something to
+compare everything else against. The middle four show what happens as users
+pile on. The last one is the stress test, ramped slowly on purpose so I could
+see roughly how many users it was up to when it broke.
+
+I cleared the listeners between every run so results didn't get mixed together,
+and restarted the app container (\texttt{docker compose restart api}) between
+runs so a previous run couldn't affect the next one. I also generated JMeter's
+HTML report for the baseline and stress runs; both are in the repo under
+\texttt{jmeter/html-report-baseline} and \texttt{jmeter/html-report-stress}.
+The charts in this report come from a short Python script
+(\texttt{jmeter/make\_figures.py}) that reads the same \texttt{.jtl} files,
+because I wanted to compare runs against each other and JMeter's HTML report
+only covers one run at a time.
+
+% ===========================================================================
+\section{Results}
+% ===========================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_baseline.pdf}
+\caption{With one user. (a) Median and 95th percentile response time for each
+endpoint; (b) average response size. The main page is both the slowest and by
+far the biggest.}
+\label{fig:baseline}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_load.pdf}
+\caption{As users pile on. (a) Throughput stops improving after about 10 users
+and then drops off a cliff at 200 because the app has crashed; (b) response
+time keeps climbing for every endpoint. Note the log scale.}
+\label{fig:load}
+\end{figure*}
+
+\subsection{With one user}
+Figure~\ref{fig:baseline} shows the baseline. Everything is fast in absolute
+terms, with nothing over a p95 of 90~ms, but the endpoints are very different
+from each other. A cover image comes back in 8~ms at the median, a category page
+in 17~ms, and the main page in 25~ms with a p95 of 86~ms.
+
+The size chart explains most of it. The main page is 415~KiB because it renders
+all 379 books into one document, while a category page is only 14~KiB. Search
+sits in the middle at 78~KiB. So the slow endpoint is slow mainly because it's
+doing a lot more work per request, not because the query is complicated. That
+surprised me a bit, because I expected the regex search to be the expensive one
+given it runs on an unindexed field, but search and category are close to
+each other, so scanning 379 small documents clearly isn't the problem.
+
+\subsection{As more users show up}
+Figure~\ref{fig:load} is the interesting one. Throughput goes up from 45~req/s
+with one user to about 70~req/s at 10 users, and then it just stops: 65 at
+25 users, 68 at 50. That flat line is the app hitting its ceiling. It makes
+sense with half a CPU core and Node being single-threaded: there's no extra
+parallelism to take advantage of, so past a certain point more users only means
+more waiting.
+
+You can see that in the response times. Nothing failed at 25 or 50 users, but
+p95 for the main page went from 86~ms to 317~ms, and even the cover images,
+which take 17~ms on their own, got up to 163~ms. The images aren't doing any more work
+than before; they're just stuck in line behind the slow pages, because
+everything shares the same event loop. So the slowest endpoint drags down the
+fast ones too.
+
+\subsection{Where it breaks}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_stress.pdf}
+\caption{The stress test, ramping to 200 users over 100~s. It's completely fine
+until about 100~s in, then throughput drops to zero and every request fails.}
+\label{fig:stress}
+\end{figure*}
+
+Figure~\ref{fig:stress} is the stress run. For the first 90 seconds it's fine,
+with around 60--70 successful requests per second and zero errors, all the way up
+to 34 users. Then at about 100 seconds, with roughly 38 users active, it falls
+over completely: the error rate goes from 0\% straight to 100\% and stays there.
+It served about 6{,}600 successful requests before that happened.
+
+It doesn't get slower and slower, it just dies. Out of 16,000 requests, 9,407
+failed, and they're all either \texttt{HttpHostConnectException} (nothing
+listening) or \texttt{NoHttpResponseException} (connection accepted then
+dropped). Checking Docker afterwards, the container is in \texttt{Exited (1)}
+and the log ends with \texttt{npm error signal SIGKILL}, which is the
+out-of-memory killer shutting down Node because it hit the 50~MB limit. So the
+failure is memory, not CPU, and I had to restart the container to get the site
+back.
+
+So the answer for maximum load is somewhere around 38 concurrent users, or
+about 6{,}600 requests into that run. That's a single run though, so I'd treat
+it as roughly right rather than exact.
+
+\subsection{How it does overall}
+Good at low load, bad at the edges. M1 is fine at realistic numbers, since p95 stays
+under 320~ms all the way to 50 users, nowhere near my one-second line. M5 is the
+clearest problem: 415~KiB for one page is four times my 100~KiB mobile budget,
+and it's behind both the slow response times and the memory crash. M3 is the
+one that bothers me most, because it's either 0\% or 100\% with nothing in
+between. There's no window where things are visibly getting worse and someone
+could react. It's working fine right up until it isn't. For M4 I'd say about
+50 users is safe and 38 is where it fell over in the stress test, which is close
+enough that I wouldn't run this anywhere near either number.
+
+% ===========================================================================
+\section{Next Steps}
+% ===========================================================================
+
+\textbf{Run JMeter from a different machine.} This is the biggest weakness in
+what I did. JMeter is sharing a laptop with the thing it's testing, and JMeter
+itself warns that GUI mode makes this worse. Running it from another machine
+would get rid of that interference and put real network latency back into the
+numbers.
+
+\textbf{Repeat the runs.} Each of my six runs happened once. That's enough to
+see the shape of the curve but not enough to trust individual numbers, and it's
+definitely not enough for the crash point. I'd want to run the stress test
+several times to see whether it always dies around 38 users or whether that
+varies. I'd also run each one for longer, since 10--50 loops won't show a slow
+memory leak.
+
+\textbf{Figure out where the time actually goes.} Everything I measured is from
+outside, so I can say the main page is slow but I'm guessing at why. Profiling
+Node would separate the database time from the HTML rendering. The two obvious
+things to try are adding an index and adding pagination, then re-measuring.
+Based on the size chart I'd bet pagination makes the bigger difference, and it
+would probably fix the memory crash too.
+
+\textbf{Test each endpoint on its own.} My setup makes every user hit all four
+endpoints, which is realistic but means I can't push one endpoint hard on its
+own. Testing the main page by itself would tell me its real ceiling instead of
+one diluted by the fast endpoints.
+
+\textbf{Automate some of it.} Doing six runs by hand in the GUI and renaming
+files each time was slow and easy to get wrong. I lost a run because a stray
+space in the thread count made JMeter quietly run zero users. JMeter can run
+from the command line, so I'd script the runs and have them save results
+automatically. For a real project I'd put a short version in CI on every pull
+request that fails if response times get noticeably worse, and leave the full
+stress test on a nightly schedule, since it takes a while and needs a quiet
+machine to give trustworthy numbers.
+
+\end{document}
